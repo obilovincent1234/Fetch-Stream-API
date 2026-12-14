@@ -8,8 +8,8 @@ const PORT = process.env.PORT || 3000;
 app.use(express.json());
 
 // Target Domain Configurations
-const ANIMESALT_BASE = "https://animesalt.cx";
-const TOONSTREAM_BASE = "https://toonstream.vip";
+const ANIMESALT_BASE = (process.env.ANIMESALT_BASE || "https://animesalt.cx").replace(/\/$/, "");
+const TOONSTREAM_BASE = (process.env.TOONSTREAM_BASE || "https://toonstream.vip").replace(/\/$/, "");
 const TMDB_API_KEY = process.env.TMDB_API_KEY || "ed9311c3613b06f414be99abaec5dd86";
 
 // Global Request Headers Generator
@@ -17,6 +17,9 @@ const getHeaders = (refererUrl) => ({
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
+    'sec-ch-ua': '"Chromium";v="137", "Google Chrome";v="137", "Not/A)Brand";v="99"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
     'Referer': refererUrl || 'https://google.com'
 });
 
@@ -88,7 +91,7 @@ const searchAnimeSalt = async (query) => {
             }
         });
         return results;
-    } catch { return []; }
+    } catch (e) { console.error('[animesalt] search failed:', e.response?.status || e.message); return []; }
 };
 
 const searchToonStream = async (query) => {
