@@ -21,6 +21,57 @@ if (proxyUrl) {
     }
 }
 
+// Webshare rotation: fetch the account proxy list via API and pick a
+// random exit per outbound request (blocked exits are skipped on the next
+// call). A static HTTPS_PROXY above takes precedence when set.
+let _wsCache = { at: 0, agents: [] };
+async function _webshareAgents() {
+    const key = process.env.WEBSHARE_API_KEY || "";
+    if (!key) return [];
+    const now = Date.now();
+    if (_wsCache.agents.length && now - _wsCache.at < 600000) return _wsCache.agents;
+    let HttpsProxyAgent;
+    try { ({ HttpsProxyAgent } = require("https-proxy-agent")); } catch { return []; }
+    const agents = [];
+    for (const endpoint of [
+        "https://proxy.webshare.io/api/v2/proxy/residential/list/",
+        "https://proxy.webshare.io/api/v2/proxy/list/",
+    ]) {
+        try {
+            const r = await axios.get(endpoint, {
+                params: { mode: "direct", page: 1, page_size: 25 },
+                headers: { Authorization: `Token ${key}` },
+                timeout: 15000, proxy: false,
+            });
+            const results = (r.data && r.data.results) || [];
+            for (const item of results) {
+                if (item.valid === false) continue;
+                const host = item.proxy_address, port = item.port;
+                if (!host || !port) continue;
+                const auth = item.username ? `${encodeURIComponent(item.username)}:${encodeURIComponent(item.password || "")}@` : "";
+                agents.push(new HttpsProxyAgent(`http://${auth}${host}:${port}`));
+            }
+            if (agents.length) break;
+        } catch (e) {
+            console.error("[webshare] list fetch failed:", e.response?.status || e.message);
+        }
+    }
+    if (agents.length) _wsCache = { at: now, agents };
+    return agents;
+}
+
+async function proxiedGet(url, opts = {}) {
+    const o = { timeout: 20000, ...opts };
+    if (!proxyUrl) {
+        const agents = await _webshareAgents().catch(() => []);
+        if (agents.length) {
+            const agent = agents[Math.floor(Math.random() * agents.length)];
+            return axios.get(url, { ...o, httpsAgent: agent, httpAgent: agent, proxy: false });
+        }
+    }
+    return axios.get(url, o);
+}
+
 app.use(express.json());
 
 // Target Domain Configurations
@@ -82,7 +133,7 @@ const detectType = (link, classText) => {
 
 const searchAnimeSalt = async (query) => {
     try {
-        const { data } = await axios.get(`${ANIMESALT_BASE}/?s=${encodeURIComponent(query)}`, { 
+        const { data } = await proxiedGet(`${ANIMESALT_BASE}/?s=${encodeURIComponent(query)}`, { 
             headers: getHeaders(ANIMESALT_BASE),
             maxRedirects: 5
         });
@@ -112,7 +163,7 @@ const searchAnimeSalt = async (query) => {
 
 const searchToonStream = async (query) => {
     try {
-        const { data } = await axios.get(`${TOONSTREAM_BASE}/s?q=${encodeURIComponent(query)}`, { 
+        const { data } = await proxiedGet(`${TOONSTREAM_BASE}/s?q=${encodeURIComponent(query)}`, { 
             headers: getHeaders(TOONSTREAM_BASE),
             maxRedirects: 5
         });
@@ -145,7 +196,7 @@ const searchToonStream = async (query) => {
 // Automatic Resolver for Embed Players
 const resolveEmbedUrl = async (embedUrl) => {
     try {
-        const { data } = await axios.get(embedUrl, { 
+        const { data } = await proxiedGet(embedUrl, { 
             headers: getHeaders(TOONSTREAM_BASE),
             timeout: 3000,
             maxRedirects: 5 
@@ -223,7 +274,7 @@ app.get('/animesalt/episodes', async (req, res) => {
     const pageUrl = fixUrl(rawUrl);
 
     try {
-        const { data } = await axios.get(pageUrl, { 
+        const { data } = await proxiedGet(pageUrl, { 
             headers: getHeaders(ANIMESALT_BASE),
             maxRedirects: 5 
         });
@@ -272,7 +323,7 @@ app.get('/animesalt/streams', async (req, res) => {
     const epUrl = fixUrl(rawUrl);
 
     try {
-        const { data } = await axios.get(epUrl, { 
+        const { data } = await proxiedGet(epUrl, { 
             headers: getHeaders(ANIMESALT_BASE),
             maxRedirects: 5 
         });
@@ -357,7 +408,7 @@ app.get('/toonstream/episodes', async (req, res) => {
     const pageUrl = fixUrl(rawUrl);
 
     try {
-        const { data } = await axios.get(pageUrl, { 
+        const { data } = await proxiedGet(pageUrl, { 
             headers: getHeaders(TOONSTREAM_BASE),
             maxRedirects: 5 
         });
@@ -408,7 +459,7 @@ app.get('/toonstream/streams', async (req, res) => {
     const epUrl = fixUrl(rawUrl);
 
     try {
-        const { data } = await axios.get(epUrl, { 
+        const { data } = await proxiedGet(epUrl, { 
             headers: getHeaders(TOONSTREAM_BASE),
             maxRedirects: 5 
         });
@@ -502,7 +553,7 @@ app.get('/tmdb/episode-thumbnail', async (req, res) => {
 
     try {
         const searchUrl = `https://api.themoviedb.org/3/search/tv?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(title)}`;
-        const searchRes = await axios.get(searchUrl);
+        const searchRes = await proxiedGet(searchUrl);
         const tvShow = searchRes.data.results[0];
 
         if (!tvShow) {
@@ -512,7 +563,7 @@ app.get('/tmdb/episode-thumbnail', async (req, res) => {
         const tvId = tvShow.id;
 
         const epUrl = `https://api.themoviedb.org/3/tv/${tvId}/season/${season}/episode/${episode}?api_key=${TMDB_API_KEY}`;
-        const epRes = await axios.get(epUrl);
+        const epRes = await proxiedGet(epUrl);
         const epData = epRes.data;
 
         if (epData && epData.still_path) {
