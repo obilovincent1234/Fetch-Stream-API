@@ -5,12 +5,28 @@ const cheerio = require('cheerio');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Optional outbound proxy (e.g. residential HTTP proxy URL in HTTPS_PROXY)
+// so datacenter egress can be replaced by a residential exit IP.
+const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || "";
+if (proxyUrl) {
+    try {
+        const { HttpsProxyAgent } = require("https-proxy-agent");
+        const agent = new HttpsProxyAgent(proxyUrl);
+        axios.defaults.httpsAgent = agent;
+        axios.defaults.httpAgent = agent;
+        axios.defaults.proxy = false;
+        console.log("[proxy] outbound proxy enabled");
+    } catch (e) {
+        console.error("[proxy] https-proxy-agent unavailable:", e.message);
+    }
+}
+
 app.use(express.json());
 
 // Target Domain Configurations
 const ANIMESALT_BASE = (process.env.ANIMESALT_BASE || "https://animesalt.cx").replace(/\/$/, "");
 const TOONSTREAM_BASE = (process.env.TOONSTREAM_BASE || "https://toonstream.vip").replace(/\/$/, "");
-const TMDB_API_KEY = process.env.TMDB_API_KEY || "ed9311c3613b06f414be99abaec5dd86";
+const TMDB_API_KEY = process.env.TMDB_API_KEY || "";
 
 // Global Request Headers Generator
 const getHeaders = (refererUrl) => ({
