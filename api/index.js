@@ -1,6 +1,7 @@
 const express = require('express');
 const axios = require('axios');
 const cheerio = require('cheerio');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -60,7 +61,51 @@ async function _webshareAgents() {
     return agents;
 }
 
+// --- SSRF guard -----------------------------------------------------------
+// Literal-IP / intranet-hostname blocking for every outbound fetch. User-
+// supplied page URLs additionally must belong to a configured base host
+// (validateAllowedUrl below). DNS-rebinding to a private address via a
+// public hostname remains a residual risk (no DNS pinning), documented in
+// the audit report.
+function isPrivateIpLiteral(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4) {
+        const [a, b] = [Number(v4[1]), Number(v4[2])];
+        return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+            || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+            || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+    }
+    if (h === '::1' || h === '::') return true;
+    if (h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb')) return true; // fe80::/10
+    if (h.startsWith('fc') || h.startsWith('fd')) return true; // fc00::/7 unique-local
+    const mapped = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (mapped) return isPrivateIpLiteral(mapped[1]);
+    return false;
+}
+function isBlockedHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')
+        || h.endsWith('.internal') || h.endsWith('.lan') || h.endsWith('.home')
+        || h.endsWith('.corp') || h.endsWith('.intranet')) return true;
+    if (isPrivateIpLiteral(h)) return true;
+    if (!h.includes('.') && !h.includes(':')) return true; // single-label intranet host
+    return false;
+}
+function assertSafeFetchUrl(rawUrl) {
+    let u;
+    try { u = new URL(rawUrl); } catch { const e = new Error('invalid URL'); e.status = 400; throw e; }
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) {
+        const e = new Error('URL must be http(s) without embedded credentials'); e.status = 400; throw e;
+    }
+    if (isBlockedHost(u.hostname)) {
+        const e = new Error('URL host is blocked (private/local destination)'); e.status = 400; throw e;
+    }
+    return u;
+}
+
 async function proxiedGet(url, opts = {}) {
+    assertSafeFetchUrl(url);
     const o = { timeout: 20000, ...opts };
     if (!proxyUrl) {
         const agents = await _webshareAgents().catch(() => []);
@@ -72,12 +117,62 @@ async function proxiedGet(url, opts = {}) {
     return axios.get(url, o);
 }
 
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
 
 // Target Domain Configurations
 const ANIMESALT_BASE = (process.env.ANIMESALT_BASE || "https://animesalt.cx").replace(/\/$/, "");
 const TOONSTREAM_BASE = (process.env.TOONSTREAM_BASE || "https://toonstream.vip").replace(/\/$/, "");
 const TMDB_API_KEY = process.env.TMDB_API_KEY || "";
+
+// --- Authentication (optional key, recommended in production) + rate limit
+// Set FETCHSTREAM_API_KEY (and the same key in the nexthour-automation
+// FETCHSTREAM_API_KEY setting) to require X-API-Key / Bearer on all routes
+// except /health and /. Unset keeps the historic open behaviour but the
+// rate limiter below still applies.
+const FETCHSTREAM_API_KEY = process.env.FETCHSTREAM_API_KEY || "";
+function safeEqual(a, b) {
+    const ba = Buffer.from(String(a || "")), bb = Buffer.from(String(b || ""));
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+app.use((req, res, next) => {
+    if (req.path === '/health' || req.path === '/') return next();
+    if (FETCHSTREAM_API_KEY) {
+        const given = req.headers['x-api-key'] || String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+        if (!safeEqual(given, FETCHSTREAM_API_KEY)) return res.status(401).json({ error: 'unauthorized' });
+    }
+    return next();
+});
+const RATE_MAX = Math.max(1, Number(process.env.RATE_LIMIT_MAX_PER_MIN) || 60);
+const rateBuckets = new Map();
+app.use((req, res, next) => {
+    if (req.path === '/health' || req.path === '/') return next();
+    const ip = req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+    const now = Date.now();
+    if (rateBuckets.size > 5000) {
+        for (const [k, v] of rateBuckets) if (now - v.start >= 60000) rateBuckets.delete(k);
+    }
+    let b = rateBuckets.get(ip);
+    if (!b || now - b.start >= 60000) { b = { start: now, count: 0 }; rateBuckets.set(ip, b); }
+    b.count++;
+    if (b.count > RATE_MAX) {
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil((b.start + 60000 - now) / 1000))));
+        return res.status(429).json({ error: 'rate limit exceeded' });
+    }
+    return next();
+});
+
+// User-supplied page URLs must belong to the configured source base:
+function validateAllowedUrl(rawUrl, base) {
+    try {
+        const u = new URL(rawUrl);
+        const b = new URL(base);
+        if (u.protocol !== b.protocol || u.username || u.password) return null;
+        if (u.hostname.toLowerCase() !== b.hostname.toLowerCase()) return null;
+        const expectedPort = b.port || (b.protocol === 'https:' ? '443' : '80');
+        if ((u.port || expectedPort) !== expectedPort) return null;
+        return u.href;
+    } catch { return null; }
+}
 
 // Global Request Headers Generator
 const getHeaders = (refererUrl) => ({
@@ -116,7 +211,8 @@ const handleScraperError = (res, err, contextMessage) => {
     return res.status(statusCode).json({
         error: message,
         upstream_status: statusCode,
-        details: err.message
+        // Never echo upstream URLs that may carry api_key/token query params.
+        details: String(err.message || '').replace(/([?&](?:api_key|token|key|ui|session)=)[^&\s'"]+/gi, '$1***').slice(0, 300)
     });
 };
 
@@ -234,6 +330,9 @@ const resolveEmbedUrl = async (embedUrl) => {
 // ==========================================
 
 // HOME STATUS ENDPOINT
+app.get('/health', (req, res) => {
+    res.json({ ok: true, service: 'fetchstream', sources: ["AnimeSalt", "ToonStream"] });
+});
 app.get('/', (req, res) => {
     res.json({
         status: "Active",
@@ -271,7 +370,8 @@ app.get('/animesalt/episodes', async (req, res) => {
     const rawUrl = req.query.url;
     if (!rawUrl) return res.status(400).json({ error: "URL is required" });
 
-    const pageUrl = fixUrl(rawUrl);
+    const pageUrl = validateAllowedUrl(fixUrl(rawUrl), ANIMESALT_BASE);
+    if (!pageUrl) return res.status(400).json({ error: "URL must belong to the configured AnimeSalt base" });
 
     try {
         const { data } = await proxiedGet(pageUrl, { 
@@ -320,7 +420,8 @@ app.get('/animesalt/streams', async (req, res) => {
     const rawUrl = req.query.url;
     if (!rawUrl) return res.status(400).json({ error: "URL is required" });
 
-    const epUrl = fixUrl(rawUrl);
+    const epUrl = validateAllowedUrl(fixUrl(rawUrl), ANIMESALT_BASE);
+    if (!epUrl) return res.status(400).json({ error: "URL must belong to the configured AnimeSalt base" });
 
     try {
         const { data } = await proxiedGet(epUrl, { 
@@ -405,7 +506,8 @@ app.get('/toonstream/episodes', async (req, res) => {
     const rawUrl = req.query.url;
     if (!rawUrl) return res.status(400).json({ error: "URL is required" });
 
-    const pageUrl = fixUrl(rawUrl);
+    const pageUrl = validateAllowedUrl(fixUrl(rawUrl), TOONSTREAM_BASE);
+    if (!pageUrl) return res.status(400).json({ error: "URL must belong to the configured ToonStream base" });
 
     try {
         const { data } = await proxiedGet(pageUrl, { 
@@ -456,7 +558,8 @@ app.get('/toonstream/streams', async (req, res) => {
     const rawUrl = req.query.url;
     if (!rawUrl) return res.status(400).json({ error: "URL is required" });
 
-    const epUrl = fixUrl(rawUrl);
+    const epUrl = validateAllowedUrl(fixUrl(rawUrl), TOONSTREAM_BASE);
+    if (!epUrl) return res.status(400).json({ error: "URL must belong to the configured ToonStream base" });
 
     try {
         const { data } = await proxiedGet(epUrl, { 
@@ -550,6 +653,13 @@ app.get('/tmdb/episode-thumbnail', async (req, res) => {
     if (!title || !season || !episode) {
         return res.status(400).json({ error: "Query parameters 'title', 'season', and 'episode' are required." });
     }
+    if (!/^\d+$/.test(String(season)) || !/^\d+$/.test(String(episode))
+        || Number(season) > 1000 || Number(episode) < 1 || Number(episode) > 10000) {
+        return res.status(400).json({ error: "Query parameters 'season' and 'episode' must be valid episode numbers." });
+    }
+    if (!TMDB_API_KEY) {
+        return res.status(503).json({ error: "TMDB_API_KEY is not configured on this service." });
+    }
 
     try {
         const searchUrl = `https://api.themoviedb.org/3/search/tv?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(title)}`;
@@ -562,7 +672,7 @@ app.get('/tmdb/episode-thumbnail', async (req, res) => {
 
         const tvId = tvShow.id;
 
-        const epUrl = `https://api.themoviedb.org/3/tv/${tvId}/season/${season}/episode/${episode}?api_key=${TMDB_API_KEY}`;
+        const epUrl = `https://api.themoviedb.org/3/tv/${encodeURIComponent(tvId)}/season/${Number(season)}/episode/${Number(episode)}?api_key=${TMDB_API_KEY}`;
         const epRes = await proxiedGet(epUrl);
         const epData = epRes.data;
 
